@@ -24,6 +24,7 @@
 #  include "interception/interception.h"
 #  include "sanitizer_common/sanitizer_addrhashmap.h"
 #  include "tsan_interceptors.h"
+#  include "tsan_interceptors_libdispatch.h"
 #  include "tsan_interface.h"
 #  include "tsan_interface_ann.h"
 
@@ -445,16 +446,25 @@ TSAN_INTERCEPTOR(void, os_unfair_recursive_lock_unlock,
 
 #  if defined(__has_include) && __has_include(<xpc/xpc.h>)
 
+static dispatch_queue_t CurrentDispatchQueue() {
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  return dispatch_get_current_queue();
+#    pragma clang diagnostic pop
+}
+
 TSAN_INTERCEPTOR(void, xpc_connection_set_event_handler,
                  xpc_connection_t connection, xpc_handler_t handler) {
   SCOPED_TSAN_INTERCEPTOR(xpc_connection_set_event_handler, connection,
                           handler);
   xpc_handler_t new_handler = Block_copy(^(xpc_object_t object) {
-    {
-      SCOPED_INTERCEPTOR_RAW(xpc_connection_set_event_handler);
-      Acquire(thr, pc, (uptr)connection);
-    }
-    handler(object);
+    block_context_t context;
+    context.queue = CurrentDispatchQueue();
+    context.block = ^{
+      handler(object);
+    };
+    context.submit_sync = (uptr)connection;
+    dispatch_callback_wrap(&context);
   });
   Release(thr, pc, (uptr)connection);
   REAL(xpc_connection_set_event_handler)(connection, new_handler);
@@ -482,11 +492,13 @@ TSAN_INTERCEPTOR(void, xpc_connection_send_message_with_reply,
   SCOPED_TSAN_INTERCEPTOR(xpc_connection_send_message_with_reply, connection,
                           message, replyq, handler);
   xpc_handler_t new_handler = Block_copy(^(xpc_object_t object) {
-    {
-      SCOPED_INTERCEPTOR_RAW(xpc_connection_send_message_with_reply);
-      Acquire(thr, pc, (uptr)connection);
-    }
-    handler(object);
+    block_context_t context;
+    context.queue = CurrentDispatchQueue();
+    context.block = ^{
+      handler(object);
+    };
+    context.submit_sync = (uptr)connection;
+    dispatch_callback_wrap(&context);
   });
   Release(thr, pc, (uptr)connection);
   REAL(xpc_connection_send_message_with_reply)
