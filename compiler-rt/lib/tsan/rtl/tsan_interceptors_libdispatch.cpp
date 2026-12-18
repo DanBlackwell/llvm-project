@@ -13,13 +13,12 @@
 
 #include "tsan_interceptors_libdispatch.h"
 
-#include "sanitizer_common/sanitizer_common.h"
+#include "BlocksRuntime/Block.h"
 #include "interception/interception.h"
+#include "sanitizer_common/sanitizer_common.h"
+#include "tsan_dispatch_defs.h"
 #include "tsan_interceptors.h"
 #include "tsan_rtl.h"
-
-#include "BlocksRuntime/Block.h"
-#include "tsan_dispatch_defs.h"
 
 #if SANITIZER_APPLE
 # include <Availability.h>
@@ -70,7 +69,7 @@ static dispatch_queue_t GetTargetQueueFromSource(dispatch_source_t source) {
   return tq;
 }
 
-static block_context_t *AllocContext(ThreadState *thr, uptr pc,
+static block_context_t* AllocContext(ThreadState* thr, uptr pc,
                                      dispatch_queue_t queue,
                                      dispatch_block_t block) {
   block_context_t *new_context =
@@ -119,7 +118,7 @@ static void dispatch_sync_post_execute(ThreadState *thr, uptr pc,
   } while (q);
 }
 
-void dispatch_callback_wrap(void *param) {
+void dispatch_callback_wrap(void* param) {
   SCOPED_INTERCEPTOR_RAW(dispatch_callback_wrap);
   block_context_t *context = (block_context_t *)param;
 
@@ -142,7 +141,7 @@ void dispatch_callback_wrap(void *param) {
     SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();                           \
     dispatch_block_t heap_block = Block_copy(block);                         \
     SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();                             \
-    block_context_t *new_context = AllocContext(thr, pc, q, heap_block);     \
+    block_context_t* new_context = AllocContext(thr, pc, q, heap_block);     \
     new_context->release_block_in_callback = true;                           \
     new_context->is_barrier_block = barrier;                                 \
     Release(thr, pc, (uptr)new_context);                                     \
@@ -151,55 +150,54 @@ void dispatch_callback_wrap(void *param) {
     SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();                             \
   }
 
-#define DISPATCH_INTERCEPT_SYNC_B(name, barrier)                             \
-  TSAN_INTERCEPTOR(void, name, dispatch_queue_t q,                           \
-                   DISPATCH_NOESCAPE dispatch_block_t block) {               \
-    SCOPED_TSAN_INTERCEPTOR(name, q, block);                                 \
-    block_context_t new_context;                                             \
-    new_context.queue = q;                                                   \
-    new_context.block = block;                                               \
-    new_context.submitted_synchronously = true;                              \
-    new_context.is_barrier_block = barrier;                                  \
-    Release(thr, pc, (uptr)&new_context);                                    \
-    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();                           \
-    REAL(name##_f)(q, &new_context, dispatch_callback_wrap);                 \
-    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();                             \
-    Acquire(thr, pc, (uptr)&new_context);                                    \
+#define DISPATCH_INTERCEPT_SYNC_B(name, barrier)               \
+  TSAN_INTERCEPTOR(void, name, dispatch_queue_t q,             \
+                   DISPATCH_NOESCAPE dispatch_block_t block) { \
+    SCOPED_TSAN_INTERCEPTOR(name, q, block);                   \
+    block_context_t new_context;                               \
+    new_context.queue = q;                                     \
+    new_context.block = block;                                 \
+    new_context.submitted_synchronously = true;                \
+    new_context.is_barrier_block = barrier;                    \
+    Release(thr, pc, (uptr) & new_context);                    \
+    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();             \
+    REAL(name##_f)(q, &new_context, dispatch_callback_wrap);   \
+    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();               \
+    Acquire(thr, pc, (uptr) & new_context);                    \
   }
 
-#define DISPATCH_INTERCEPT_ASYNC_F(name, barrier)                 \
-  TSAN_INTERCEPTOR(void, name, dispatch_queue_t q, void *context, \
+#define DISPATCH_INTERCEPT_ASYNC_F(name, barrier)                        \
+  TSAN_INTERCEPTOR(void, name, dispatch_queue_t q, void* context,        \
+                   dispatch_function_t work) {                           \
+    SCOPED_TSAN_INTERCEPTOR(name, q, context, work);                     \
+    dispatch_block_t heap_block = Block_copy(^{                          \
+      work(context);                                                     \
+    });                                                                  \
+    block_context_t* new_context = AllocContext(thr, pc, q, heap_block); \
+    new_context->release_block_in_callback = true;                       \
+    new_context->is_barrier_block = barrier;                             \
+    Release(thr, pc, (uptr)new_context);                                 \
+    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();                       \
+    REAL(name)(q, new_context, dispatch_callback_wrap);                  \
+    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();                         \
+  }
+
+#define DISPATCH_INTERCEPT_SYNC_F(name, barrier)                  \
+  TSAN_INTERCEPTOR(void, name, dispatch_queue_t q, void* context, \
                    dispatch_function_t work) {                    \
     SCOPED_TSAN_INTERCEPTOR(name, q, context, work);              \
-    dispatch_block_t heap_block = Block_copy(^{                   \
+    block_context_t new_context;                                  \
+    new_context.queue = q;                                        \
+    new_context.block = ^{                                        \
       work(context);                                              \
-    });                                                           \
-    block_context_t *new_context =                                \
-        AllocContext(thr, pc, q, heap_block);                     \
-    new_context->release_block_in_callback = true;                \
-    new_context->is_barrier_block = barrier;                      \
-    Release(thr, pc, (uptr)new_context);                          \
+    };                                                            \
+    new_context.submitted_synchronously = true;                   \
+    new_context.is_barrier_block = barrier;                       \
+    Release(thr, pc, (uptr) & new_context);                       \
     SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();                \
-    REAL(name)(q, new_context, dispatch_callback_wrap);           \
+    REAL(name)(q, &new_context, dispatch_callback_wrap);          \
     SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();                  \
-  }
-
-#define DISPATCH_INTERCEPT_SYNC_F(name, barrier)                              \
-  TSAN_INTERCEPTOR(void, name, dispatch_queue_t q, void *context,             \
-                   dispatch_function_t work) {                                \
-    SCOPED_TSAN_INTERCEPTOR(name, q, context, work);                          \
-    block_context_t new_context;                                              \
-    new_context.queue = q;                                                    \
-    new_context.block = ^{                                                    \
-      work(context);                                                          \
-    };                                                                        \
-    new_context.submitted_synchronously = true;                               \
-    new_context.is_barrier_block = barrier;                                   \
-    Release(thr, pc, (uptr)&new_context);                                     \
-    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();                            \
-    REAL(name)(q, &new_context, dispatch_callback_wrap);                      \
-    SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();                              \
-    Acquire(thr, pc, (uptr)&new_context);                                     \
+    Acquire(thr, pc, (uptr) & new_context);                       \
   }
 
 #define DISPATCH_INTERCEPT(name, barrier)             \
@@ -248,7 +246,7 @@ TSAN_INTERCEPTOR(void, dispatch_after, dispatch_time_t when,
   SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();
   dispatch_block_t heap_block = Block_copy(block);
   SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();
-  block_context_t *new_context = AllocContext(thr, pc, queue, heap_block);
+  block_context_t* new_context = AllocContext(thr, pc, queue, heap_block);
   new_context->release_block_in_callback = true;
   Release(thr, pc, (uptr)new_context);
   SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();
@@ -392,7 +390,7 @@ TSAN_INTERCEPTOR(void, dispatch_group_notify, dispatch_group_t group,
     block();
   });
   SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();
-  block_context_t *new_context = AllocContext(thr, pc, q, heap_block);
+  block_context_t* new_context = AllocContext(thr, pc, q, heap_block);
   new_context->release_block_in_callback = true;
   new_context->is_barrier_block = true;
   Release(thr, pc, (uptr)new_context);
@@ -579,7 +577,7 @@ TSAN_INTERCEPTOR(dispatch_data_t, dispatch_data_create, const void *buffer,
   SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_START();
   dispatch_block_t heap_block = Block_copy(destructor);
   SCOPED_TSAN_INTERCEPTOR_USER_CALLBACK_END();
-  block_context_t *new_context = AllocContext(thr, pc, q, heap_block);
+  block_context_t* new_context = AllocContext(thr, pc, q, heap_block);
   new_context->release_block_in_callback = true;
   uptr submit_sync = (uptr)new_context;
   Release(thr, pc, submit_sync);
